@@ -103,6 +103,7 @@ impl Backend {
 pub struct EngineSet<Req, Res> {
     category: &'static str,
     engines: Vec<DynEngine<Req, Res>>,
+    auto_excluded: HashSet<&'static str>,
 }
 
 impl<Req, Res> EngineSet<Req, Res>
@@ -113,7 +114,17 @@ where
     /// Build a set from the engines registered for `category` (`"text"`,
     /// `"news"`, `"images"`, `"videos"`, `"books"`).
     pub fn new(category: &'static str, engines: Vec<DynEngine<Req, Res>>) -> Self {
-        Self { category, engines }
+        Self {
+            category,
+            engines,
+            auto_excluded: HashSet::new(),
+        }
+    }
+
+    /// Exclude an explicitly registered engine from `Backend::Auto` selection
+    /// while still allowing callers to request it explicitly by name.
+    pub fn exclude_from_auto(&mut self, engine_name: &'static str) {
+        self.auto_excluded.insert(engine_name);
     }
 
     /// The category this set serves.
@@ -153,7 +164,9 @@ where
                 keys.extend(
                     engine_keys
                         .iter()
-                        .filter(|key| !keys.iter().any(|k| k == *key))
+                        .filter(|key| {
+                            !keys.iter().any(|k| k == *key) && !self.auto_excluded.contains(*key)
+                        })
                         .map(|key| (*key).to_owned())
                         .collect::<Vec<_>>(),
                 );

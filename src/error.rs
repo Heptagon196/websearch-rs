@@ -75,7 +75,28 @@ impl WebSearchError {
     /// The `EngineBlocked` (403/429) and `HttpStatus` branches are kept for
     /// callers that build errors from a `wreq` error that carries a status;
     /// they are unreachable from the engines.
+    #[cfg(feature = "wreq-client")]
     pub(crate) fn from_wreq(error: wreq::Error) -> Self {
+        if error.is_timeout() {
+            return Self::Timeout(error.to_string());
+        }
+
+        if let Some(status) = error.status() {
+            if status.as_u16() == 403 || status.as_u16() == 429 {
+                return Self::EngineBlocked(format!("engine returned HTTP status {status}"));
+            }
+
+            return Self::HttpStatus {
+                status: status.as_u16(),
+                message: error.to_string(),
+            };
+        }
+
+        Self::Http(error.to_string())
+    }
+
+    #[cfg(feature = "portable")]
+    pub(crate) fn from_reqwest(error: reqwest::Error) -> Self {
         if error.is_timeout() {
             return Self::Timeout(error.to_string());
         }

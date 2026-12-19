@@ -6,10 +6,24 @@
 //! the parser and XPath need. `csrc/html_shim.c` reproduces lxml's parser
 //! setup on top of it.
 
+#[cfg(feature = "libxml2-html")]
 use std::env;
+#[cfg(feature = "libxml2-html")]
 use std::path::PathBuf;
 
 fn main() {
+    #[cfg(not(feature = "libxml2-html"))]
+    {
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
+
+    #[cfg(feature = "libxml2-html")]
+    build_libxml2();
+}
+
+#[cfg(feature = "libxml2-html")]
+fn build_libxml2() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let source = manifest.join("vendor").join("libxml2");
     if !source.join("CMakeLists.txt").exists() {

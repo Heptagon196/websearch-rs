@@ -23,26 +23,34 @@ pub struct EngineRegistry {
 
 impl EngineRegistry {
     /// Build the registry with every available engine registered.
+    /// `bing` is explicitly registered, while `include_bing_in_auto` defaults to `false`
+    /// so Bing participates in `auto` search only when explicitly opted in.
     pub fn new() -> Self {
+        Self::with_bing_auto(false)
+    }
+
+    /// Build the registry with explicit control over whether `bing` participates in `Backend::Auto`.
+    pub fn with_bing_auto(include_bing_in_auto: bool) -> Self {
+        let mut text_set = EngineSet::new(
+            "text",
+            vec![
+                Arc::new(text::Wikipedia::new()),
+                Arc::new(text::Baidu::new()),
+                Arc::new(text::Sogou::new()),
+                Arc::new(text::Bing::new()),
+                Arc::new(text::DuckDuckGo::new()),
+                Arc::new(text::Brave::new()),
+                Arc::new(text::Grokipedia::new()),
+                Arc::new(text::Mojeek::new()),
+                Arc::new(text::Yahoo::new()),
+                Arc::new(text::Startpage::new()),
+            ],
+        );
+        if !include_bing_in_auto {
+            text_set.exclude_from_auto("bing");
+        }
         Self {
-            // Text `bing` and `yandex` are intentionally NOT registered: upstream
-            // ddgs v9.16.1 marks both `disabled = True` (bing: irrelevant results,
-            // since v9.9.2; yandex: since v9.15.0), and its registry skips disabled
-            // engines entirely. Their modules are kept in `engines::text`; to
-            // re-enable one, add `Arc::new(text::Bing::new())` /
-            // `Arc::new(text::Yandex::new())` here once upstream re-enables it.
-            text: EngineSet::new(
-                "text",
-                vec![
-                    Arc::new(text::Wikipedia::new()),
-                    Arc::new(text::DuckDuckGo::new()),
-                    Arc::new(text::Brave::new()),
-                    Arc::new(text::Grokipedia::new()),
-                    Arc::new(text::Mojeek::new()),
-                    Arc::new(text::Yahoo::new()),
-                    Arc::new(text::Startpage::new()),
-                ],
-            ),
+            text: text_set,
             news: EngineSet::new(
                 "news",
                 vec![

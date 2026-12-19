@@ -10,10 +10,19 @@ pub mod blocking;
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod diagnostics;
 pub mod engines;
 pub mod error;
 pub mod extract;
+#[cfg(feature = "libxml2-html")]
 pub(crate) mod html;
+#[cfg(all(feature = "portable", not(feature = "libxml2-html")))]
+#[path = "html_portable.rs"]
+pub(crate) mod html;
+#[cfg(feature = "wreq-client")]
+pub mod http;
+#[cfg(all(feature = "portable", not(feature = "wreq-client")))]
+#[path = "http_portable.rs"]
 pub mod http;
 pub(crate) mod normalize;
 pub mod ranking;

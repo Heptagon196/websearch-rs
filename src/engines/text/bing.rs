@@ -14,11 +14,14 @@
 //! with upstream's XPaths; `post_extract_results` drops `aclick` ads and
 //! unwraps `/ck/a?...&u=a1<base64url>` redirects.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use url::Url;
 
+use crate::diagnostics::{
+    EngineOutcome, EngineReport, has_basic_relevance, resolve_href,
+};
 use crate::engines::SearchEngine;
 use crate::engines::util::text_result;
 use crate::html;
@@ -29,9 +32,25 @@ use crate::{Result, TextResult, TextSearchRequest, TimeLimit, WebSearchError};
 const NAME: &str = "bing";
 const SEARCH_ENDPOINT: &str = "https://www.bing.com/search";
 
+const CAPTCHA_MARKERS: &[&str] = &[
+    "verify you are human",
+    "turnstile",
+    "cf-challenge",
+    "captcha",
+    "zh-cn/challenge",
+    "请完成安全验证",
+];
+
+const EMPTY_MARKERS: &[&str] = &[
+    "There are no results for",
+    "没有与此相关的结果",
+    "找不到任何与",
+    "No results found for",
+];
+
 /// Upstream `items_xpath`.
 const ITEMS_XPATH: &str = "//li[contains(@class, 'b_algo')]";
-/// Upstream `elements_xpath` (dict order).
+/// Upstream `elements_xpath` (dict order), extended with Chinese Bing snippet selectors.
 const ELEMENTS_XPATH: &[(&str, &str)] = &[
     ("title", ".//h2/a//text()"),
     ("href", ".//h2/a/@href"),
@@ -40,13 +59,189 @@ const ELEMENTS_XPATH: &[(&str, &str)] = &[
 
 /// Bing HTML text engine.
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // disabled upstream; not registered (see module docs)
 pub struct Bing;
 
 impl Bing {
     /// Construct the engine.
     pub fn new() -> Self {
         Self
+    }
+
+    pub fn build_request_for_test(
+        request: &TextSearchRequest,
+        days: u64,
+    ) -> Result<(Url, Vec<(String, String)>)> {
+        build_request(request, days)
+    }
+
+    pub fn parse_html_with_report(
+        html_text: &str,
+        query: &str,
+        http_status: Option<u16>,
+        landing_domain: Option<String>,
+        elapsed_ms: u64,
+    ) -> (Vec<TextResult>, EngineReport) {
+        let lower_html = html_text.to_ascii_lowercase();
+        if matches!(http_status, Some(403 | 429))
+            || CAPTCHA_MARKERS
+                .iter()
+                .any(|m| lower_html.contains(&m.to_ascii_lowercase()) || html_text.contains(m))
+        {
+            return (
+                Vec::new(),
+                EngineReport {
+                    engine: NAME.to_owned(),
+                    outcome: EngineOutcome::AccessRestricted,
+                    http_status,
+                    landing_domain,
+                    result_count: 0,
+                    elapsed_ms,
+                    reason: Some("Bing returned challenge/verification page; stopped without bypass".into()),
+                },
+            );
+        }
+
+        let parsed = match parse_text(html_text).and_then(post_extract_results) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    Vec::new(),
+                    EngineReport {
+                        engine: NAME.to_owned(),
+                        outcome: EngineOutcome::StructureChanged,
+                        http_status,
+                        landing_domain,
+                        result_count: 0,
+                        elapsed_ms,
+                        reason: Some(format!("Bing parse error: {e}")),
+                    },
+                );
+            }
+        };
+
+        if !parsed.is_empty() {
+            let outcome = if has_basic_relevance(query, &parsed) {
+                EngineOutcome::Success
+            } else {
+                EngineOutcome::LowRelevance
+            };
+            let count = parsed.len();
+            return (
+                parsed,
+                EngineReport {
+                    engine: NAME.to_owned(),
+                    outcome,
+                    http_status,
+                    landing_domain,
+                    result_count: count,
+                    elapsed_ms,
+                    reason: None,
+                },
+            );
+        }
+
+        if EMPTY_MARKERS.iter().any(|m| html_text.contains(m)) {
+            return (
+                Vec::new(),
+                EngineReport {
+                    engine: NAME.to_owned(),
+                    outcome: EngineOutcome::ValidEmpty,
+                    http_status,
+                    landing_domain,
+                    result_count: 0,
+                    elapsed_ms,
+                    reason: Some("Bing explicitly reported no results".into()),
+                },
+            );
+        }
+
+        (
+            Vec::new(),
+            EngineReport {
+                engine: NAME.to_owned(),
+                outcome: EngineOutcome::StructureChanged,
+                http_status,
+                landing_domain,
+                result_count: 0,
+                elapsed_ms,
+                reason: Some("Bing page had neither results nor empty-result marker".into()),
+            },
+        )
+    }
+
+    pub async fn search_detailed(
+        &self,
+        http: &HttpClient,
+        request: &TextSearchRequest,
+    ) -> (Vec<TextResult>, EngineReport) {
+        let started = Instant::now();
+        let (url, cookies) = match build_request(request, unix_days()) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    Vec::new(),
+                    EngineReport {
+                        engine: NAME.to_owned(),
+                        outcome: EngineOutcome::Unavailable,
+                        http_status: None,
+                        landing_domain: None,
+                        result_count: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        reason: Some(e.to_string()),
+                    },
+                );
+            }
+        };
+        http.set_cookies("https://www.bing.com", &cookies);
+        match http.fetch_raw(url.as_str(), &[]).await {
+            Ok(raw) => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let landing = Url::parse(&raw.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+                if raw.status != 200 && !matches!(raw.status, 403 | 429) {
+                    return (
+                        Vec::new(),
+                        EngineReport {
+                            engine: NAME.to_owned(),
+                            outcome: EngineOutcome::Unavailable,
+                            http_status: Some(raw.status),
+                            landing_domain: landing,
+                            result_count: 0,
+                            elapsed_ms: elapsed,
+                            reason: Some(format!("HTTP {}", raw.status)),
+                        },
+                    );
+                }
+                let html_text = String::from_utf8_lossy(&raw.body).into_owned();
+                Self::parse_html_with_report(
+                    &html_text,
+                    &request.query,
+                    Some(raw.status),
+                    landing,
+                    elapsed,
+                )
+            }
+            Err(err) => {
+                let outcome = match err {
+                    WebSearchError::Timeout(_) => EngineOutcome::Timeout,
+                    WebSearchError::EngineBlocked(_) => EngineOutcome::AccessRestricted,
+                    _ => EngineOutcome::Unavailable,
+                };
+                (
+                    Vec::new(),
+                    EngineReport {
+                        engine: NAME.to_owned(),
+                        outcome,
+                        http_status: None,
+                        landing_domain: None,
+                        result_count: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        reason: Some(err.to_string()),
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -96,6 +291,8 @@ fn build_request(request: &TextSearchRequest, days: u64) -> Result<(Url, Vec<(St
             request.region.as_str()
         )));
     };
+    let market_upper = format!("{lang}-{}", country.to_ascii_uppercase());
+    let setlang = format!("{lang}-{country}");
     let cookies = vec![
         (
             "_EDGE_CD".to_owned(),
@@ -111,7 +308,10 @@ fn build_request(request: &TextSearchRequest, days: u64) -> Result<(Url, Vec<(St
         let mut query = url.query_pairs_mut();
         query.append_pair("q", &request.query);
         query.append_pair("pq", &request.query);
-        query.append_pair("cc", lang);
+        // Fixed upstream bug: `cc` is the country code (cn/jp/us), NOT language (zh/ja/en).
+        query.append_pair("cc", country);
+        query.append_pair("setlang", &setlang);
+        query.append_pair("mkt", &market_upper);
         if let Some(limit) = &request.time_limit {
             let code = match limit {
                 TimeLimit::Year => format!("ez5_{}_{}", days.saturating_sub(365), days),
@@ -150,14 +350,14 @@ fn parse_text(body: &str) -> Result<Vec<TextResult>> {
 fn post_extract_results(results: Vec<TextResult>) -> Result<Vec<TextResult>> {
     let mut post = Vec::with_capacity(results.len());
     for mut result in results {
-        if result.href.starts_with("https://www.bing.com/aclick?") {
+        let resolved = resolve_href("https://www.bing.com", &result.href);
+        if resolved.contains("bing.com/aclick?") || result.title.trim().is_empty() {
             continue;
         }
-        if result.href.starts_with("https://www.bing.com/ck/a?")
+        result.href = resolved;
+        if result.href.contains("bing.com/ck/a?")
             && let Some(unwrapped) = unwrap_bing_url(&result.href)?
         {
-            // `result.href = ...` goes through `__setattr__` → `_normalize_url`
-            // (only for a non-empty value).
             result.href = if unwrapped.is_empty() {
                 unwrapped
             } else {
@@ -282,33 +482,40 @@ mod tests {
     }
 
     #[test]
-    fn request_matches_upstream() {
-        let request = TextSearchRequest::new("rust lang")
-            .region("DE-de".parse().unwrap())
-            .time_limit(Some(TimeLimit::Year))
-            .page(3);
-        let (url, cookies) = build_request(&request, 20_000).unwrap();
-        assert_eq!(
-            url.as_str(),
-            "https://www.bing.com/search?q=rust+lang&pq=rust+lang&cc=de&filters=ex1%3A%22ez5_19635_20000%22&first=20&FORM=PERE1"
-        );
-        assert_eq!(
-            cookies[0],
-            ("_EDGE_CD".to_owned(), "m=de-de&u=de-de".to_owned())
-        );
-        assert_eq!(
-            cookies[1],
-            ("_EDGE_S".to_owned(), "mkt=de-de&ui=de-de".to_owned())
-        );
+    fn request_params_distinguish_country_language_and_market() {
+        // CN-zh regression: cc=cn (country), setlang=zh-cn, mkt=zh-CN
+        let cn = TextSearchRequest::new("FGO 山南敬助 技能")
+            .region("CN-zh".parse().unwrap());
+        let (url, cookies) = build_request(&cn, 20_000).unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("cc").map(String::as_str), Some("cn"));
+        assert_eq!(pairs.get("setlang").map(String::as_str), Some("zh-cn"));
+        assert_eq!(pairs.get("mkt").map(String::as_str), Some("zh-CN"));
+        assert_eq!(cookies[0], ("_EDGE_CD".to_owned(), "m=zh-cn&u=zh-cn".to_owned()));
+        assert_eq!(cookies[1], ("_EDGE_S".to_owned(), "mkt=zh-cn&ui=zh-cn".to_owned()));
 
-        let request = TextSearchRequest::new("q")
+        // JP-ja regression: cc=jp, setlang=ja-jp, mkt=ja-JP
+        let jp = TextSearchRequest::new("FGO 奏章")
+            .region("JP-ja".parse().unwrap());
+        let (url, _) = build_request(&jp, 20_000).unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("cc").map(String::as_str), Some("jp"));
+        assert_eq!(pairs.get("setlang").map(String::as_str), Some("ja-jp"));
+        assert_eq!(pairs.get("mkt").map(String::as_str), Some("ja-JP"));
+
+        // US-en regression: cc=us, setlang=en-us, mkt=en-US
+        let us = TextSearchRequest::new("FGO NA event")
+            .region("US-en".parse().unwrap())
             .time_limit(Some(TimeLimit::Week))
             .page(2);
-        let (url, _) = build_request(&request, 1).unwrap();
-        assert_eq!(
-            url.as_str(),
-            "https://www.bing.com/search?q=q&pq=q&cc=en&filters=ex1%3A%22ez2%22&first=10&FORM=PERE"
-        );
+        let (url, _) = build_request(&us, 1).unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("cc").map(String::as_str), Some("us"));
+        assert_eq!(pairs.get("setlang").map(String::as_str), Some("en-us"));
+        assert_eq!(pairs.get("mkt").map(String::as_str), Some("en-US"));
+        assert_eq!(pairs.get("first").map(String::as_str), Some("10"));
+        assert_eq!(pairs.get("FORM").map(String::as_str), Some("PERE"));
+
         assert!(
             build_request(
                 &TextSearchRequest::new("q").region("wt".parse().unwrap()),

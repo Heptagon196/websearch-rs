@@ -39,12 +39,19 @@ path = "src/lib.rs"
 name = "websearch"
 path = "src/bin/websearch.rs"
 
+[features]
+default = ["wreq-client", "libxml2-html"]
+wreq-client = ["dep:wreq", "dep:wreq-util"]
+libxml2-html = ["dep:cmake", "dep:cc"]
+portable = ["dep:reqwest", "dep:scraper"]
+
 [dependencies]
 async-trait = "0.1"
 # Result-field normalization (port of ddgs `utils._normalize_text`): ICU for
 # NFC and Unicode categories (also pulled by url/idna), markup5ever for the
 # HTML5 entity table used by the `html.unescape` port, regex (also pulled by
-# bindgen). HTML parsing itself is the vendored libxml2 (see build.rs).
+# bindgen). HTML parsing itself is the vendored libxml2 (see build.rs) or pure
+# Rust `scraper` under the `portable` feature.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 markup5ever = "0.12"
@@ -71,16 +78,19 @@ thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "net", "signal"] }
 tracing = "0.1"
 url = "2"
-# Transport: BoringSSL-backed browser impersonation. Pinned to exact prerelease
-# versions because this is the first Apache-2.0 release line — wreq-util 2.x and
-# earlier 3.0 prereleases were GPL-3.0/LGPL-3.0, which are incompatible with this
-# crate's permissive license. The `deny.toml` license gate blocks any future bump
-# that reintroduces a copyleft version. Do not relax these pins without checking
-# the resolved licenses (see deny.toml).
-# `cookies`: per-engine persistent cookie store (primp's `cookie_store=True`).
-# `socks`: SOCKS proxies, e.g. the `tb` alias `socks5h://127.0.0.1:9150`.
-wreq = { version = "=6.0.0-rc.29", features = ["charset", "cookies", "form", "socks"] }
-wreq-util = "=3.0.0-rc.12"
+# Transport: BoringSSL-backed browser impersonation (optional via `wreq-client`).
+wreq = { version = "=6.0.0-rc.29", features = ["charset", "cookies", "form", "socks"], optional = true }
+wreq-util = { version = "=3.0.0-rc.12", optional = true }
+# Portable pure-Rust transport + HTML parser for cross-platform desktop/Android builds
+# without BoringSSL/NASM or libxml2 CMake dependencies.
+reqwest = { version = "0.12", default-features = false, features = ["cookies", "gzip", "brotli", "deflate", "socks"], optional = true }
+scraper = { version = "0.22", optional = true }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "gzip", "brotli", "deflate", "socks"], optional = true }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "cookies", "gzip", "brotli", "deflate", "socks"], optional = true }
 
 # Host-local time zone for Bing news dates (`astimezone` on a naive datetime),
 # via the same C `localtime_r`/`localtime_s` CPython calls. Already in the tree.
@@ -89,10 +99,9 @@ libc = "0.2"
 
 [build-dependencies]
 # Build the vendored libxml2 (vendor/libxml2, v2.14.6 = the version lxml 6.1.3
-# bundles) and the C shim in csrc/. Both crates are already in the tree via
-# boring-sys.
-cmake = "0.1"
-cc = "1"
+# bundles) and the C shim in csrc/ when `libxml2-html` feature is enabled.
+cmake = { version = "0.1", optional = true }
+cc = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "test-util", "io-std", "io-util", "net"] }

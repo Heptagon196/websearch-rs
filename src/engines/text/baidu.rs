@@ -79,7 +79,6 @@ impl Baidu {
             || landing_domain
                 .as_deref()
                 .is_some_and(|d| d.contains("wappass.baidu.com") || d.contains("verify.baidu.com"))
-            || CAPTCHA_MARKERS.iter().any(|m| html_text.contains(m))
         {
             return (
                 Vec::new(),
@@ -130,6 +129,21 @@ impl Baidu {
                     result_count: count,
                     elapsed_ms,
                     reason: None,
+                },
+            );
+        }
+
+        if CAPTCHA_MARKERS.iter().any(|m| html_text.contains(m)) {
+            return (
+                Vec::new(),
+                EngineReport {
+                    engine: NAME.to_owned(),
+                    outcome: EngineOutcome::AccessRestricted,
+                    http_status,
+                    landing_domain,
+                    result_count: 0,
+                    elapsed_ms,
+                    reason: Some("Baidu returned verification/captcha page; stopped without bypass".into()),
                 },
             );
         }
@@ -351,9 +365,15 @@ fn parse_baidu_items(html_text: &str) -> Result<Vec<TextResult>> {
         })
         .unwrap_or_default();
 
+        let normalized_href = normalize_url(&chosen_href);
+        let safe_href = if normalized_href.contains('\u{FFFD}') {
+            chosen_href.trim().replace(' ', "+")
+        } else {
+            normalized_href
+        };
         results.push(TextResult {
             title,
-            href: normalize_url(&chosen_href),
+            href: safe_href,
             body: normalize_text(&body_raw),
         });
     }

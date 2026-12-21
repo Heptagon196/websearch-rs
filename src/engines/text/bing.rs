@@ -81,12 +81,7 @@ impl Bing {
         landing_domain: Option<String>,
         elapsed_ms: u64,
     ) -> (Vec<TextResult>, EngineReport) {
-        let lower_html = html_text.to_ascii_lowercase();
-        if matches!(http_status, Some(403 | 429))
-            || CAPTCHA_MARKERS
-                .iter()
-                .any(|m| lower_html.contains(&m.to_ascii_lowercase()) || html_text.contains(m))
-        {
+        if matches!(http_status, Some(403 | 429)) {
             return (
                 Vec::new(),
                 EngineReport {
@@ -96,7 +91,7 @@ impl Bing {
                     landing_domain,
                     result_count: 0,
                     elapsed_ms,
-                    reason: Some("Bing returned challenge/verification page; stopped without bypass".into()),
+                    reason: Some("Bing returned HTTP 403/429 challenge/rate limit; stopped without bypass".into()),
                 },
             );
         }
@@ -136,6 +131,25 @@ impl Bing {
                     result_count: count,
                     elapsed_ms,
                     reason: None,
+                },
+            );
+        }
+
+        let lower_html = html_text.to_ascii_lowercase();
+        if CAPTCHA_MARKERS
+            .iter()
+            .any(|m| lower_html.contains(&m.to_ascii_lowercase()) || html_text.contains(m))
+        {
+            return (
+                Vec::new(),
+                EngineReport {
+                    engine: NAME.to_owned(),
+                    outcome: EngineOutcome::AccessRestricted,
+                    http_status,
+                    landing_domain,
+                    result_count: 0,
+                    elapsed_ms,
+                    reason: Some("Bing returned challenge/verification page; stopped without bypass".into()),
                 },
             );
         }
@@ -561,6 +575,40 @@ mod tests {
         assert_eq!(urlsafe_b64decode("aGk=").unwrap(), b"hi");
         assert_eq!(urlsafe_b64decode("a!G!k=").unwrap(), b"hi");
         assert_eq!(urlsafe_b64decode("aGk=garbage").unwrap(), b"hi");
+    }
+
+    #[test]
+    fn bing_results_with_turnstile_css_token_not_false_positive_captcha() {
+        let html = r#"<html><body>
+            <script>var allowlist = ["focus-container", "cf-turnstile-wrapper", "rd_tb_cnt"];</script>
+            <ol id="b_results">
+              <li class="b_algo">
+                <h2><a href="https://fgo.wiki/w/%E9%98%BF%E5%B0%94%E6%89%98%E8%8E%89%E9%9B%85">阿尔托莉雅·潘德拉贡 - Mooncell FGO Wiki</a></h2>
+                <p>FGO 阿尔托莉雅技能与宝具详情攻略。</p>
+              </li>
+            </ol>
+        </body></html>"#;
+        let (results, report) = Bing::parse_html_with_report(
+            html,
+            "FGO 阿尔托莉雅 技能",
+            Some(200),
+            Some("cn.bing.com".to_owned()),
+            120,
+        );
+        assert_eq!(report.outcome, EngineOutcome::Success);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].title.contains("阿尔托莉雅"));
+
+        let challenge_html = r#"<html><body><div class="cf-turnstile-wrapper">Verify you are human</div></body></html>"#;
+        let (empty_res, challenge_rep) = Bing::parse_html_with_report(
+            challenge_html,
+            "FGO 阿尔托莉雅 技能",
+            Some(200),
+            Some("cn.bing.com".to_owned()),
+            90,
+        );
+        assert!(empty_res.is_empty());
+        assert_eq!(challenge_rep.outcome, EngineOutcome::AccessRestricted);
     }
 
     /// Verifies the XPaths on Bing's live markup.

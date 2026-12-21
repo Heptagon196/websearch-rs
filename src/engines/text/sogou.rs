@@ -75,7 +75,6 @@ impl Sogou {
             || landing_domain
                 .as_deref()
                 .is_some_and(|d| d.contains("antispider"))
-            || CAPTCHA_MARKERS.iter().any(|m| html_text.contains(m))
         {
             return (
                 Vec::new(),
@@ -126,6 +125,21 @@ impl Sogou {
                     result_count: count,
                     elapsed_ms,
                     reason: None,
+                },
+            );
+        }
+
+        if CAPTCHA_MARKERS.iter().any(|m| html_text.contains(m)) {
+            return (
+                Vec::new(),
+                EngineReport {
+                    engine: NAME.to_owned(),
+                    outcome: EngineOutcome::AccessRestricted,
+                    http_status,
+                    landing_domain,
+                    result_count: 0,
+                    elapsed_ms,
+                    reason: Some("Sogou returned antispider/captcha page; stopped without bypass".into()),
                 },
             );
         }

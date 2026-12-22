@@ -93,6 +93,57 @@ fn baidu_offline_fixtures_cover_normal_ads_gbk_empty_captcha_and_drift() {
         20,
     );
     assert_eq!(low_rep.outcome, EngineOutcome::LowRelevance);
+
+    // 6. Modern Baidu DOM: summary-text / cu-line-clamp / cos-row snippets, result-op c-container dedup,
+    //    first @href only, tn param, and lightapp.baidu.com noise filtering when >=3 organic results exist.
+    let url_tn = Baidu::build_url(&TextSearchRequest::new("FGO 山南敬助 技能")).unwrap();
+    assert!(url_tn.as_str().contains("tn=88093251_62_hao_pg"));
+
+    let modern_html = r#"<html><body>
+        <div class="result-op c-container" mu="https://fgo.wiki/w/山南敬助">
+            <h3><a href="/link?url=first">山南敬助 - Mooncell</a><a href="/link?url=second"> 官网</a></h3>
+            <span class="summary-text_560AW">山南敬助技能组与宝具详细评测，FGO新选组从者。</span>
+        </div>
+        <div class="c-container" mu="https://baike.baidu.com/item/山南敬助">
+            <h3><a href="/link?url=bk">山南敬助_百度百科</a></h3>
+            <div class="cu-line-clamp-2">FGO四星Saber山南敬助技能与强化本详情。</div>
+        </div>
+        <div class="c-container" mu="https://nga.178.com/read.php?tid=12345">
+            <h3><a href="/link?url=nga">FGO 山南敬助配队攻略</a></h3>
+            <div class="cos-row">NGA玩家整理的山南敬助蓝卡周回配队评测。</div>
+        </div>
+        <div class="result-op c-container" mu="https://3108.lightapp.baidu.com/video/999">
+            <h3><a href="/link?url=vid">山南敬助视频合集</a></h3>
+            <span class="c-font-normal c-color-text">短视频聚合卡片</span>
+        </div>
+    </body></html>"#;
+    let (modern_hits, modern_rep) = Baidu::parse_html_with_report(
+        modern_html,
+        "FGO 山南敬助 技能",
+        Some(200),
+        Some("www.baidu.com".into()),
+        35,
+    );
+    assert_eq!(modern_rep.outcome, EngineOutcome::Success);
+    assert_eq!(modern_hits.len(), 3, "must dedup result-op+c-container and filter lightapp noise when >=3 organic hits exist");
+    assert_eq!(modern_hits[0].href, "https://fgo.wiki/w/山南敬助");
+    assert!(
+        modern_hits[0].body.contains("山南敬助技能组"),
+        "hit[0]={:?}",
+        modern_hits[0]
+    );
+    assert!(
+        modern_hits[1].body.contains("四星Saber"),
+        "hit[1]={:?}, all={:?}",
+        modern_hits[1],
+        modern_hits
+    );
+    assert!(
+        modern_hits[2].body.contains("NGA玩家整理"),
+        "hit[2]={:?}",
+        modern_hits[2]
+    );
+    assert!(modern_hits.iter().all(|h| !h.href.contains("lightapp.baidu.com")));
 }
 
 #[test]
@@ -222,4 +273,93 @@ fn bing_cn_fixtures_registration_switch_and_cross_engine_merge() {
     assert_eq!(shared.engine_ranks[0].engine, "baidu");
     assert_eq!(shared.engine_ranks[1].engine, "sogou");
     assert_eq!(shared.engine_ranks[2].engine, "bing");
+}
+
+#[tokio::test]
+#[ignore = "hits live Baidu and Bing (read-only)"]
+async fn live_fgo_five_queries_baidu_and_bing_relevance() {
+    use std::time::Duration;
+    use websearch_rs::http::{HttpClient, HttpConfig};
+
+    let queries = [
+        "FGO 山南敬助 技能",
+        "FGO 剑美杜莎 宝具 技能",
+        "FGO 国服 活动 排期",
+        "FGO 90++ 周回 配队 Mooncell",
+        "FGO 阿尔托莉雅 技能强化",
+    ];
+    let cfg = HttpConfig {
+        timeout: Some(Duration::from_secs(10)),
+        max_retries: 0,
+        ..HttpConfig::default()
+    };
+    let baidu = Baidu::new();
+    let bing = Bing::new();
+
+    let mut baidu_ok = 0usize;
+    let mut baidu_total_hits = 0usize;
+    let mut baidu_non_empty_bodies = 0usize;
+    let mut baidu_captcha = 0usize;
+    let mut bing_false_success = 0usize;
+    let mut bing_captcha = 0usize;
+
+    for q in queries {
+        let http = HttpClient::new(&cfg).unwrap();
+        let req = TextSearchRequest::new(q).region("CN-zh".parse().unwrap());
+        let (b_hits, b_rep) = baidu.search_detailed(&http, &req).await;
+        let non_empty = b_hits.iter().filter(|h| !h.body.trim().is_empty()).count();
+        println!(
+            "[BAIDU] q={q:?} outcome={:?} status={:?} hits={} non_empty_body={} ms={} top={:?}",
+            b_rep.outcome,
+            b_rep.http_status,
+            b_hits.len(),
+            non_empty,
+            b_rep.elapsed_ms,
+            b_hits.first().map(|h| (&h.title, &h.href, &h.body))
+        );
+        if b_rep.outcome == EngineOutcome::Success {
+            baidu_ok += 1;
+        }
+        if b_rep.outcome == EngineOutcome::AccessRestricted {
+            baidu_captcha += 1;
+        }
+        baidu_total_hits += b_hits.len();
+        baidu_non_empty_bodies += non_empty;
+
+        let http2 = HttpClient::new(&cfg).unwrap();
+        let (bi_hits, bi_rep) = bing.search_detailed(&http2, &req).await;
+        println!(
+            "[BING ] q={q:?} outcome={:?} status={:?} hits={} ms={} top={:?}",
+            bi_rep.outcome,
+            bi_rep.http_status,
+            bi_hits.len(),
+            bi_rep.elapsed_ms,
+            bi_hits.first().map(|h| (&h.title, &h.href))
+        );
+        if bi_rep.outcome == EngineOutcome::AccessRestricted {
+            bing_captcha += 1;
+        }
+        if bi_rep.outcome == EngineOutcome::Success
+            && bi_hits
+                .iter()
+                .all(|h| !h.title.contains("山南") && !h.title.contains("美杜莎") && !h.title.contains("排期") && !h.title.contains("90++") && !h.title.contains("阿尔托莉雅"))
+        {
+            bing_false_success += 1;
+        }
+    }
+
+    println!(
+        "SUMMARY: baidu_ok={baidu_ok}/5 baidu_total_hits={baidu_total_hits} baidu_non_empty_bodies={baidu_non_empty_bodies} baidu_captcha={baidu_captcha} bing_false_success={bing_false_success} bing_captcha={bing_captcha}"
+    );
+    assert!(baidu_ok >= 4, "expected >=4/5 Baidu Success, got {baidu_ok}");
+    assert_eq!(baidu_captcha, 0, "expected 0% Baidu false CAPTCHA");
+    assert_eq!(bing_captcha, 0, "expected 0% Bing false CAPTCHA");
+    assert_eq!(
+        bing_false_success, 0,
+        "degraded Bing SERP must be classified as LowRelevance, never Success"
+    );
+    assert!(
+        baidu_non_empty_bodies * 2 >= baidu_total_hits,
+        "expected >=50% non-empty Baidu snippets, got {baidu_non_empty_bodies}/{baidu_total_hits}"
+    );
 }

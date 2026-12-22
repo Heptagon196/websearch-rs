@@ -155,25 +155,126 @@ pub fn merge_engine_results(per_engine: &[(&str, &[TextResult])]) -> Vec<MergedS
     hits
 }
 
+const GENERIC_QUERY_TOKENS: &[&str] = &[
+    "fgo",
+    "攻略",
+    "wiki",
+    "mooncell",
+    "国服",
+    "日服",
+    "活动",
+    "指南",
+    "教程",
+    "大全",
+];
+
+fn host_matches_site(href: &str, required_site: &str) -> bool {
+    let target = required_site.trim().trim_start_matches('.').to_ascii_lowercase();
+    if target.is_empty() {
+        return true;
+    }
+    if let Ok(parsed) = Url::parse(href.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            return h == target || h.ends_with(&format!(".{target}"));
+        }
+    }
+    href.to_ascii_lowercase().contains(&target)
+}
+
 /// Check whether extracted hits have basic lexical relevance against the query tokens.
-/// Returns `true` if at least one non-trivial query term appears in the top 5 hits.
+///
+/// - When `site:<domain>` is present in `query`, at least one of the top 5 hits must match that host.
+/// - For single-token queries, that token must appear in the top 5 hits.
+/// - For multi-token queries (`>= 2` tokens), at least 2 distinct query tokens must appear in the
+///   top 5 hits, AND if the query contains non-generic distinctive tokens (i.e. beyond generic
+///   boilerplate like `fgo` / `攻略` / `wiki`), at least one distinctive token must match.
+///   This prevents degraded single-keyword SERPs (e.g. generic FGO homepages matching only `"fgo"`)
+///   from falsely passing as `EngineOutcome::Success` and halting auto-fallback.
 pub fn has_basic_relevance(query: &str, results: &[TextResult]) -> bool {
     if results.is_empty() {
         return false;
     }
-    let tokens: Vec<String> = query
-        .split(|c: char| c.is_whitespace() || matches!(c, ':' | '/' | '-' | '_' | '，' | '。'))
-        .map(|t| t.trim().to_lowercase())
-        .filter(|t| t.chars().count() >= 2 && !t.starts_with("site:"))
-        .collect();
-    if tokens.is_empty() {
+
+    let mut required_sites: Vec<String> = Vec::new();
+    let mut non_site_parts: Vec<&str> = Vec::new();
+    for raw_part in query.split_whitespace() {
+        let trimmed = raw_part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(site_val) = lower.strip_prefix("site:") {
+            let domain = site_val
+                .trim_matches(|c: char| matches!(c, '/' | '"' | '\'' | '，' | '。'))
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !domain.is_empty() {
+                required_sites.push(domain.to_owned());
+            }
+        } else if !trimmed.is_empty() {
+            non_site_parts.push(trimmed);
+        }
+    }
+
+    let top = &results[..results.len().min(5)];
+
+    if !required_sites.is_empty() {
+        let site_hit = top.iter().any(|r| {
+            required_sites
+                .iter()
+                .any(|site| host_matches_site(&r.href, site))
+        });
+        if !site_hit {
+            return false;
+        }
+    }
+
+    let mut all_tokens: Vec<String> = Vec::new();
+    for part in non_site_parts {
+        for piece in part.split(|c: char| {
+            matches!(
+                c,
+                ':' | '/' | '-' | '_' | '，' | '。' | '、' | '(' | ')' | '（' | '）' | '〔' | '〕' | '【' | '】' | '"' | '\''
+            )
+        }) {
+            let tok = piece.trim().to_lowercase();
+            if tok.chars().count() >= 2 && !all_tokens.contains(&tok) {
+                all_tokens.push(tok);
+            }
+        }
+    }
+
+    if all_tokens.is_empty() {
         return true;
     }
-    let top = &results[..results.len().min(5)];
-    top.iter().any(|r| {
-        let hay = format!("{} {} {}", r.title, r.body, r.href).to_lowercase();
-        tokens.iter().any(|tok| hay.contains(tok))
-    })
+
+    let hays: Vec<String> = top
+        .iter()
+        .map(|r| format!("{} {} {}", r.title, r.body, r.href).to_lowercase())
+        .collect();
+
+    let token_matched = |tok: &str| hays.iter().any(|h| h.contains(tok));
+    let matched_all_count = all_tokens.iter().filter(|t| token_matched(t)).count();
+
+    if all_tokens.len() == 1 {
+        return matched_all_count >= 1;
+    }
+
+    let distinctive_tokens: Vec<&String> = all_tokens
+        .iter()
+        .filter(|t| !GENERIC_QUERY_TOKENS.contains(&t.as_str()))
+        .collect();
+
+    if distinctive_tokens.is_empty() {
+        return matched_all_count >= 2;
+    }
+
+    let matched_distinctive_count = distinctive_tokens
+        .iter()
+        .filter(|t| token_matched(t))
+        .count();
+
+    matched_all_count >= 2 && matched_distinctive_count >= 1
 }
 
 /// Resolve relative search hrefs safely against the engine origin.
@@ -237,5 +338,50 @@ mod tests {
         assert_eq!(merged[0].engine_ranks[1], EngineRank { engine: "sogou".into(), rank: 1 });
         assert_eq!(merged[0].engine_ranks[2], EngineRank { engine: "bing".into(), rank: 1 });
         assert_eq!(merged[0].body, "更完整的活动兑换截止日期说明");
+    }
+
+    #[test]
+    fn basic_relevance_rejects_degraded_single_token_serps_and_enforces_site_filter() {
+        // Generic FGO homepages matching only "fgo" must be LowRelevance for multi-token FGO queries
+        let degraded_bing = vec![
+            TextResult {
+                title: "英灵图鉴 - FGO官网".into(),
+                href: "https://game.bilibili.com/fgo/".into(),
+                body: "命运冠位指定国服官网新人入门攻略".into(),
+            },
+            TextResult {
+                title: "FGO 活动公告汇总".into(),
+                href: "https://game.bilibili.com/fgo/news".into(),
+                body: "FGO 国服活动与更新汇总".into(),
+            },
+        ];
+        assert!(!has_basic_relevance("FGO 山南敬助 技能", &degraded_bing));
+        assert!(!has_basic_relevance("FGO 国服 活动 排期", &degraded_bing));
+        assert!(!has_basic_relevance("FGO 90++ 周回 配队 Mooncell", &degraded_bing));
+
+        // Real relevant hits pass
+        let relevant_baidu = vec![TextResult {
+            title: "山南敬助 - 百度百科".into(),
+            href: "https://baike.baidu.com/item/山南敬助".into(),
+            body: "FGO 山南敬助从者技能与宝具详情".into(),
+        }];
+        assert!(has_basic_relevance("FGO 山南敬助 技能", &relevant_baidu));
+
+        // site:<domain> must match at least one hit on that host
+        assert!(!has_basic_relevance("site:fgo.wiki 山南敬助", &relevant_baidu));
+        let mooncell_hit = vec![TextResult {
+            title: "山南敬助 - Mooncell".into(),
+            href: "https://fgo.wiki/w/山南敬助".into(),
+            body: "从者数据".into(),
+        }];
+        assert!(has_basic_relevance("site:fgo.wiki 山南敬助", &mooncell_hit));
+
+        // Multi-token non-FGO query rejects single-token generic hit
+        let generic_rust = vec![TextResult {
+            title: "Rust Programming Language".into(),
+            href: "https://www.rust-lang.org/".into(),
+            body: "A language empowering everyone to build reliable software.".into(),
+        }];
+        assert!(!has_basic_relevance("rust tokio tutorial", &generic_rust));
     }
 }

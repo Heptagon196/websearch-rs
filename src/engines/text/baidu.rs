@@ -25,6 +25,8 @@ const SEARCH_ENDPOINT: &str = "https://www.baidu.com/s";
 const CAPTCHA_MARKERS: &[&str] = &[
     "wappass.baidu.com",
     "verify.baidu.com",
+    "bioc-static.cdn.bcebos.com",
+    "ds_svcp.html",
     "百度安全验证",
     "安全验证",
     "网络不给力，请稍后重试",
@@ -38,11 +40,14 @@ const EMPTY_MARKERS: &[&str] = &[
     "没有找到相关结果",
 ];
 
-const AD_HREF_PATTERNS: &[&str] = &[
-    "baidu.com/baidu.php",
+const AD_HOSTS: &[&str] = &[
     "e.baidu.com",
     "pos.baidu.com",
     "fengchao.baidu.com",
+];
+
+const AD_PATH_PATTERNS: &[&str] = &[
+    "baidu.com/baidu.php",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -61,6 +66,7 @@ impl Baidu {
             q.append_pair("wd", &request.query);
             q.append_pair("rn", "10");
             q.append_pair("ie", "utf-8");
+            q.append_pair("tn", "88093251_62_hao_pg");
             if pn > 0 {
                 q.append_pair("pn", &pn.to_string());
             }
@@ -76,9 +82,11 @@ impl Baidu {
         elapsed_ms: u64,
     ) -> (Vec<TextResult>, EngineReport) {
         if matches!(http_status, Some(403 | 429))
-            || landing_domain
-                .as_deref()
-                .is_some_and(|d| d.contains("wappass.baidu.com") || d.contains("verify.baidu.com"))
+            || landing_domain.as_deref().is_some_and(|d| {
+                d.contains("wappass.baidu.com")
+                    || d.contains("verify.baidu.com")
+                    || d.contains("bioc-static.cdn.bcebos.com")
+            })
         {
             return (
                 Vec::new(),
@@ -204,6 +212,7 @@ impl Baidu {
         let headers = [
             ("Accept-Language", "zh-CN,zh;q=0.9"),
             ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            ("Referer", "https://www.baidu.com/"),
         ];
         match http.fetch_raw(url.as_str(), &headers).await {
             Ok(raw) => {
@@ -314,19 +323,39 @@ fn is_ad_container(class_attr: &str, has_placeid: bool, href: &str, badge_text: 
         return true;
     }
     let lower_href = href.to_ascii_lowercase();
-    if AD_HREF_PATTERNS.iter().any(|p| lower_href.contains(p)) {
+    if AD_PATH_PATTERNS.iter().any(|p| lower_href.contains(p)) {
         return true;
     }
+    if let Ok(parsed) = Url::parse(href.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            if AD_HOSTS
+                .iter()
+                .any(|ad| h == *ad || h.ends_with(&format!(".{ad}")))
+            {
+                return true;
+            }
+        }
+    }
     badge_text.contains("广告") || badge_text.contains("商业推广")
+}
+
+fn is_lightapp_video_noise(href: &str) -> bool {
+    Url::parse(href.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|host| host == "lightapp.baidu.com" || host.ends_with(".lightapp.baidu.com"))
 }
 
 fn parse_baidu_items(html_text: &str) -> Result<Vec<TextResult>> {
     let doc = html::Document::fromstring(html_text)?;
     let root = doc.root();
     let containers = root.xpath_nodes(
-        "//div[contains(@class, 'c-container')] | //div[contains(@class, 'result-op')]",
+        "//div[contains(@class, 'c-container') or contains(@class, 'result-op')]",
     )?;
-    let mut results = Vec::new();
+    let mut seen_hrefs = std::collections::HashSet::<String>::new();
+    let mut organic = Vec::new();
+    let mut lightapp_fallback = Vec::new();
     for item in containers {
         let class_attr = item.xpath_joined("./@class").unwrap_or_default();
         let has_placeid = !item.xpath_joined("./@data-placeid").unwrap_or_default().is_empty();
@@ -335,8 +364,16 @@ fn parse_baidu_items(html_text: &str) -> Result<Vec<TextResult>> {
             .unwrap_or_default();
 
         let title = normalize_text(&item.xpath_joined(".//h3//a//text()").unwrap_or_default());
-        let raw_href = item.xpath_joined(".//h3//a/@href").unwrap_or_default();
-        let mu_attr = item.xpath_joined("./@mu").unwrap_or_default();
+        let raw_href = item
+            .xpath_strings(".//h3//a/@href")
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| !s.trim().is_empty()))
+            .unwrap_or_default();
+        let mu_attr = item
+            .xpath_strings("./@mu")
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| !s.trim().is_empty()))
+            .unwrap_or_default();
 
         let chosen_href = if mu_attr.starts_with("http://") || mu_attr.starts_with("https://") {
             mu_attr
@@ -351,31 +388,53 @@ fn parse_baidu_items(html_text: &str) -> Result<Vec<TextResult>> {
             continue;
         }
 
-        let body_raw = [
-            ".//span[contains(@class, 'content-right')]//text()",
-            ".//div[contains(@class, 'c-abstract')]//text()",
-            ".//div[contains(@class, 'c-span-last')]//text()",
-            ".//p//text()",
-        ]
-        .iter()
-        .find_map(|xp| {
-            let s = item.xpath_joined(xp).unwrap_or_default();
-            let clean = collapse_whitespace(&s);
-            (!clean.is_empty()).then_some(clean)
-        })
-        .unwrap_or_default();
-
         let normalized_href = normalize_url(&chosen_href);
         let safe_href = if normalized_href.contains('\u{FFFD}') {
             chosen_href.trim().replace(' ', "+")
         } else {
             normalized_href
         };
-        results.push(TextResult {
+
+        if !seen_hrefs.insert(safe_href.clone()) {
+            continue;
+        }
+
+        let body_raw = [
+            ".//span[contains(@class, 'content-right')]//text()",
+            ".//span[contains(@class, 'summary-text')]//text()",
+            ".//div[contains(@class, 'summary-text')]//text()",
+            ".//span[contains(@class, 'cu-line-clamp')]//text()",
+            ".//div[contains(@class, 'cu-line-clamp')]//text()",
+            ".//div[contains(@class, 'c-abstract')]//text()",
+            ".//div[contains(@class, 'c-span-last')]//text()",
+            ".//span[contains(@class, 'c-font-normal') and contains(@class, 'c-color-text')]//text()",
+            ".//div[contains(@class, 'cos-row')]//text()",
+            ".//p//text()",
+        ]
+        .iter()
+        .find_map(|xp| {
+            let s = item.xpath_joined(xp).unwrap_or_default();
+            let clean = collapse_whitespace(&s);
+            (!clean.is_empty() && clean != title).then_some(clean)
+        })
+        .unwrap_or_default();
+
+        let entry = TextResult {
             title,
             href: safe_href,
             body: normalize_text(&body_raw),
-        });
+        };
+        if is_lightapp_video_noise(&entry.href) {
+            lightapp_fallback.push(entry);
+        } else {
+            organic.push(entry);
+        }
     }
-    Ok(results)
+
+    if organic.len() >= 3 {
+        Ok(organic)
+    } else {
+        organic.extend(lightapp_fallback);
+        Ok(organic)
+    }
 }

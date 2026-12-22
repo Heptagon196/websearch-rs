@@ -37,9 +37,10 @@ const EMPTY_MARKERS: &[&str] = &[
     "找不到和您的查询",
 ];
 
-const AD_HREF_PATTERNS: &[&str] = &[
+const AD_HOSTS: &[&str] = &["e.sogou.com"];
+
+const AD_PATH_PATTERNS: &[&str] = &[
     "sogou.com/bill_cpc",
-    "e.sogou.com",
     "sogou.com/cpc",
 ];
 
@@ -200,6 +201,7 @@ impl Sogou {
         let headers = [
             ("Accept-Language", "zh-CN,zh;q=0.9"),
             ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            ("Referer", "https://www.sogou.com/"),
         ];
         match http.fetch_raw(url.as_str(), &headers).await {
             Ok(raw) => {
@@ -308,8 +310,19 @@ fn is_ad_item(class_attr: &str, data_ad: &str, href: &str, badge: &str) -> bool 
         return true;
     }
     let lower_href = href.to_ascii_lowercase();
-    if AD_HREF_PATTERNS.iter().any(|p| lower_href.contains(p)) {
+    if AD_PATH_PATTERNS.iter().any(|p| lower_href.contains(p)) {
         return true;
+    }
+    if let Ok(parsed) = Url::parse(href.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            if AD_HOSTS
+                .iter()
+                .any(|ad| h == *ad || h.ends_with(&format!(".{ad}")))
+            {
+                return true;
+            }
+        }
     }
     badge.contains("广告") || badge.contains("商业推广")
 }

@@ -136,10 +136,20 @@ impl Bing {
         }
 
         let lower_html = html_text.to_ascii_lowercase();
-        if CAPTCHA_MARKERS
+        let matched_captcha_signals = CAPTCHA_MARKERS
             .iter()
-            .any(|m| lower_html.contains(&m.to_ascii_lowercase()) || html_text.contains(m))
-        {
+            .filter(|m| lower_html.contains(&m.to_ascii_lowercase()) || html_text.contains(*m))
+            .count();
+        let has_structured_challenge = landing_domain
+            .as_deref()
+            .is_some_and(|d| d.contains("challenge") || d.contains("captcha"))
+            || lower_html.contains("<title>verify")
+            || lower_html.contains("<title>just a moment")
+            || (lower_html.contains("<form")
+                && (lower_html.contains("cf-turnstile")
+                    || lower_html.contains("g-recaptcha")
+                    || lower_html.contains("h-captcha")));
+        if has_structured_challenge || matched_captcha_signals >= 2 {
             return (
                 Vec::new(),
                 EngineReport {
@@ -207,7 +217,15 @@ impl Bing {
             }
         };
         http.set_cookies("https://www.bing.com", &cookies);
-        match http.fetch_raw(url.as_str(), &[]).await {
+        let accept_lang = bing_accept_language(request.region.as_str());
+        let headers = [
+            ("Accept-Language", accept_lang),
+            (
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+        ];
+        match http.fetch_raw(url.as_str(), &headers).await {
             Ok(raw) => {
                 let elapsed = started.elapsed().as_millis() as u64;
                 let landing = Url::parse(&raw.url)
@@ -350,17 +368,52 @@ fn build_request(request: &TextSearchRequest, days: u64) -> Result<(Url, Vec<(St
     Ok((url, cookies))
 }
 
+fn bing_accept_language(region: &str) -> &'static str {
+    let lower = region.to_ascii_lowercase();
+    if lower.ends_with("-zh") || lower.starts_with("cn-") || lower.starts_with("zh-") {
+        "zh-CN,zh;q=0.9,en;q=0.5"
+    } else if lower.ends_with("-ja") || lower.starts_with("jp-") || lower.starts_with("ja-") {
+        "ja-JP,ja;q=0.9,en;q=0.5"
+    } else if lower.ends_with("-ko") || lower.starts_with("kr-") || lower.starts_with("ko-") {
+        "ko-KR,ko;q=0.9,en;q=0.5"
+    } else {
+        "en-US,en;q=0.9"
+    }
+}
+
+fn safe_normalize_href(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let normalized = normalize_url(raw);
+    if normalized.contains('\u{FFFD}') {
+        raw.trim().replace(' ', "+")
+    } else {
+        normalized
+    }
+}
+
 /// Upstream `BaseSearchEngine.extract_results` with Bing's XPaths, evaluated
-/// by libxml2 exactly like lxml.
+/// by libxml2 exactly like lxml. Preserves non-UTF-8 (e.g. GBK) percent-encoded
+/// hrefs without `\u{FFFD}` corruption.
 fn parse_text(body: &str) -> Result<Vec<TextResult>> {
     Ok(html::extract_results(body, ITEMS_XPATH, ELEMENTS_XPATH)?
         .into_iter()
-        .map(|fields| text_result(&fields))
+        .map(|fields| {
+            let mut result = text_result(&fields);
+            if result.href.contains('\u{FFFD}') {
+                let raw_href = crate::engines::util::field(&fields, "href");
+                result.href = safe_normalize_href(&raw_href);
+            }
+            result
+        })
         .collect())
 }
 
-/// Upstream `post_extract_results`. A decode failure in `unwrap_bing_url`
-/// raises upstream, which fails the engine; it does here too.
+/// Post-process Bing results: strip `aclick` ads and unwrap `/ck/a?...&u=a1<b64>`
+/// redirects. A decode failure on a single item falls back to keeping its raw
+/// URL rather than failing the entire page, and non-UTF-8 percent-encoded URLs
+/// (e.g. GBK paths) are preserved without `\u{FFFD}` corruption.
 fn post_extract_results(results: Vec<TextResult>) -> Result<Vec<TextResult>> {
     let mut post = Vec::with_capacity(results.len());
     for mut result in results {
@@ -369,14 +422,10 @@ fn post_extract_results(results: Vec<TextResult>) -> Result<Vec<TextResult>> {
             continue;
         }
         result.href = resolved;
-        if result.href.contains("bing.com/ck/a?")
-            && let Some(unwrapped) = unwrap_bing_url(&result.href)?
-        {
-            result.href = if unwrapped.is_empty() {
-                unwrapped
-            } else {
-                normalize_url(&unwrapped)
-            };
+        if result.href.contains("bing.com/ck/a?") {
+            if let Ok(Some(unwrapped)) = unwrap_bing_url(&result.href) {
+                result.href = safe_normalize_href(&unwrapped);
+            }
         }
         post.push(result);
     }
@@ -609,6 +658,49 @@ mod tests {
         );
         assert!(empty_res.is_empty());
         assert_eq!(challenge_rep.outcome, EngineOutcome::AccessRestricted);
+
+        // Single stray "captcha" string without structured challenge or >=2 indicators must NOT trip cooldown
+        let stray_html = r#"<html><body><script>var cfg = { captchaEndpoint: "/none" };</script><div>empty</div></body></html>"#;
+        let (_, stray_rep) = Bing::parse_html_with_report(
+            stray_html,
+            "FGO 阿尔托莉雅 技能",
+            Some(200),
+            Some("cn.bing.com".to_owned()),
+            80,
+        );
+        assert_eq!(stray_rep.outcome, EngineOutcome::StructureChanged);
+    }
+
+    #[test]
+    fn bing_preserves_gbk_urls_and_survives_single_malformed_redirect() {
+        let html = r#"<html><body>
+            <ol id="b_results">
+              <li class="b_algo">
+                <h2><a href="https://fgo.wiki/w/%D0%C2%C8%CB%C8%EB%C3%C5">FGO 新人入门攻略</a></h2>
+                <p>山南敬助与新人入门指南</p>
+              </li>
+              <li class="b_algo">
+                <h2><a href="https://www.bing.com/ck/a?u=a1aHR0c">FGO 山南敬助技能测评</a></h2>
+                <p>畸形跳转链接不应导致整页失败</p>
+              </li>
+            </ol>
+        </body></html>"#;
+        let (results, report) = Bing::parse_html_with_report(
+            html,
+            "FGO 山南敬助 技能",
+            Some(200),
+            Some("cn.bing.com".to_owned()),
+            50,
+        );
+        assert_eq!(report.outcome, EngineOutcome::Success);
+        assert_eq!(results.len(), 2);
+        assert!(
+            !results[0].href.contains('\u{FFFD}'),
+            "GBK percent-encoded URL must not corrupt into U+FFFD: {}",
+            results[0].href
+        );
+        assert_eq!(results[0].href, "https://fgo.wiki/w/%D0%C2%C8%CB%C8%EB%C3%C5");
+        assert_eq!(results[1].href, "https://www.bing.com/ck/a?u=a1aHR0c");
     }
 
     /// Verifies the XPaths on Bing's live markup.
